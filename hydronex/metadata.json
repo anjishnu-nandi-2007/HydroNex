@@ -1,0 +1,6 @@
+{
+  "name": "HydroNex \u2014 Public Water Quality Monitoring",
+  "description": "HydroNex presents public CPCB river-water monitoring observations, station coverage, measurement timestamps, and water-quality analytics. Municipal pipeline telemetry and leakage monitoring are not represented as live data unless an authorized provider is connected.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

@@ -1,0 +1,257 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+:root {
+  --hx-bg: #050816;
+  --hx-sidebar: #091426;
+  --hx-panel: #0D1B2E;
+  --hx-panel-hover: #11233B;
+  --hx-border: #203C58;
+  --hx-cyan: #00E5FF;
+  --hx-blue: #367BFF;
+  --hx-teal: #00F5C4;
+  --hx-normal: #00E68A;
+  --hx-warning: #FFC247;
+  --hx-critical: #FF416C;
+  --hx-offline: #64748B;
+  --hx-text: #F2F7FF;
+  --hx-text-muted: #91A6C2;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--hx-bg);
+    color: var(--hx-text);
+    font-family: "DM Sans", system-ui, -apple-system, sans-serif;
+    overflow-x: clip;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    letter-spacing: -0.015em;
+  }
+
+  .font-mono-num {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* High-contrast visible keyboard focus across all interactive controls */
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [role="button"]:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid #00E5FF;
+    outline-offset: 2px;
+  }
+}
+
+/* Custom slim dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #050816;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #203C58;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #2E547A;
+}
+
+/* Leaflet GIS Control-Room Styling */
+.leaflet-container {
+  background: #050816 !important;
+  font-family: "DM Sans", system-ui, sans-serif !important;
+  color: #F2F7FF;
+}
+
+.leaflet-control-attribution {
+  background: rgba(9, 20, 38, 0.48) !important;
+  color: #91A6C2 !important;
+  font-size: 9.5px !important;
+  border-top-left-radius: 4px;
+  padding: 1px 5px !important;
+}
+
+.leaflet-control-attribution a {
+  color: #00E5FF !important;
+}
+
+.hx-ph-badge-divicon .hx-ph-badge-pill,
+.hx-inline-pipe-label > div {
+  opacity: 0.78;
+  transition: opacity 0.18s ease, background-color 0.18s ease;
+}
+
+.hx-ph-badge-divicon:hover .hx-ph-badge-pill,
+.hx-inline-pipe-label:hover > div {
+  opacity: 1;
+  background: rgba(5, 8, 22, 0.9) !important;
+}
+
+.leaflet-tooltip.hx-map-tooltip {
+  background: rgba(9, 20, 38, 0.9);
+  border: 1px solid #203C58;
+  color: #F2F7FF;
+  border-radius: 6px;
+  padding: 6px 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+}
+
+.leaflet-tooltip.hx-map-tooltip::before {
+  border-top-color: #203C58;
+}
+
+/* Glowing GeoJSON pipeline strokes */
+.hx-pipe-normal {
+  filter: drop-shadow(0 0 4px rgba(0, 230, 138, 0.55));
+}
+
+.hx-pipe-warning {
+  filter: drop-shadow(0 0 5px rgba(255, 194, 71, 0.65));
+}
+
+.hx-pipe-leakage {
+  filter: drop-shadow(0 0 6px rgba(255, 65, 108, 0.8));
+}
+
+.hx-pipe-unavailable {
+  opacity: 0.55;
+}
+
+.hx-pipe-selected-glow {
+  filter: drop-shadow(0 0 8px rgba(0, 229, 255, 0.95));
+}
+
+/* Directional water flow animations scaled by live volumetric flow rate */
+@keyframes hx-flow-dash {
+  to {
+    stroke-dashoffset: -44;
+  }
+}
+
+.hx-pipe-flow-animated {
+  stroke-dasharray: 10 12;
+  animation: hx-flow-dash 1.15s linear infinite;
+}
+
+.hx-flow-fast {
+  stroke-dasharray: 8 14;
+  animation: hx-flow-dash 0.85s linear infinite;
+}
+
+.hx-flow-medium {
+  stroke-dasharray: 8 14;
+  animation: hx-flow-dash 1.45s linear infinite;
+}
+
+.hx-flow-slow {
+  stroke-dasharray: 7 15;
+  animation: hx-flow-dash 2.35s linear infinite;
+}
+
+/* Secondary branch & street spur directional water flow animations */
+@keyframes hx-branch-flow-dash {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+.hx-branch-flow-fast {
+  stroke-dasharray: 5 9;
+  animation: hx-branch-flow-dash 0.78s linear infinite;
+}
+
+.hx-branch-flow-medium {
+  stroke-dasharray: 5 9;
+  animation: hx-branch-flow-dash 1.25s linear infinite;
+}
+
+.hx-branch-flow-slow {
+  stroke-dasharray: 4 10;
+  animation: hx-branch-flow-dash 1.95s linear infinite;
+}
+
+/* Subtle restrained pulse rings for map stations and leakage pins */
+@keyframes hx-station-pulse {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.72;
+  }
+  70% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@keyframes hx-leak-pulse {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.8;
+  }
+  75% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+}
+
+.hx-marker-pulse-cyan {
+  animation: hx-station-pulse 2.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.hx-marker-pulse-red {
+  animation: hx-leak-pulse 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* Respect reduced motion globally and via user setting */
+@media (prefers-reduced-motion: reduce) {
+  .hx-pipe-flow-animated,
+  .hx-flow-fast,
+  .hx-flow-medium,
+  .hx-flow-slow,
+  .hx-branch-flow-fast,
+  .hx-branch-flow-medium,
+  .hx-branch-flow-slow,
+  .hx-marker-pulse-cyan,
+  .hx-marker-pulse-red {
+    animation: none !important;
+  }
+}
+
+.hx-reduced-motion .hx-pipe-flow-animated,
+.hx-reduced-motion .hx-flow-fast,
+.hx-reduced-motion .hx-flow-medium,
+.hx-reduced-motion .hx-flow-slow,
+.hx-reduced-motion .hx-branch-flow-fast,
+.hx-reduced-motion .hx-branch-flow-medium,
+.hx-reduced-motion .hx-branch-flow-slow,
+.hx-reduced-motion .hx-marker-pulse-cyan,
+.hx-reduced-motion .hx-marker-pulse-red {
+  animation: none !important;
+}

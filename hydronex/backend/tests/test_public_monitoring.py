@@ -276,6 +276,7 @@ def test_provider_uses_last_successful_snapshot_after_upstream_failure():
     assert stale["source"]["connection_status"] == "stale-cache"
     assert stale["stations"] == first["stations"]
     assert stale["source"]["retrieved_at"] == first["source"]["retrieved_at"]
+    assert provider.get_status()["connection_status"] == "stale-cache"
     assert station_attempts == 4
 
 
@@ -287,6 +288,7 @@ def test_provider_surfaces_upstream_failure_when_no_snapshot_exists():
 
     with pytest.raises(PublicDataError, match="temporarily unavailable"):
         provider.get_data()
+    assert provider.get_status()["connection_status"] == "unavailable"
 
 
 def test_public_monitoring_endpoint_validates_territory_and_shapes_response(tmp_path):

@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import threading
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
@@ -7,7 +10,7 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -15,12 +18,41 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .config import Settings, load_settings
 from .database import get_db
+from .historical_monitoring import HistoricalDataError, NwdpHistoricalData
 from .models import Base, PublicInquiry, PublicObservationHistory
 from .public_monitoring import CpcbPublicData, INDIAN_TERRITORIES, PublicDataError
 from .schemas import InquiryCreate
 
 logger = logging.getLogger(__name__)
 DbSession = Annotated[Session, Depends(get_db)]
+
+
+class InquiryRateLimiter:
+    def __init__(self, max_requests: int = 5, window_seconds: int = 900) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._requests: dict[str, deque[float]] = defaultdict(deque)
+        self._last_cleanup = time.monotonic()
+
+    def retry_after(self, client_id: str) -> int | None:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            if now - self._last_cleanup >= self.window_seconds:
+                for tracked_client, events in list(self._requests.items()):
+                    while events and events[0] <= cutoff:
+                        events.popleft()
+                    if not events:
+                        del self._requests[tracked_client]
+                self._last_cleanup = now
+            requests = self._requests[client_id]
+            while requests and requests[0] <= cutoff:
+                requests.popleft()
+            if len(requests) >= self.max_requests:
+                return max(1, int(requests[0] + self.window_seconds - now))
+            requests.append(now)
+            return None
 
 
 def _utc(value: datetime) -> datetime:
@@ -71,6 +103,33 @@ def _refresh_public_snapshot(
         _store_public_observations(db, monitoring_data)
 
 
+def _purge_expired_inquiries(
+    session_factory: sessionmaker[Session], retention_days: int
+) -> int:
+    cutoff = datetime.now(UTC) - timedelta(days=retention_days)
+    with session_factory() as db:
+        result = db.execute(
+            delete(PublicInquiry).where(PublicInquiry.created_at < cutoff)
+        )
+        db.commit()
+        return result.rowcount or 0
+
+
+async def _purge_expired_inquiries_periodically(
+    session_factory: sessionmaker[Session], retention_days: int
+) -> None:
+    while True:
+        await asyncio.sleep(24 * 60 * 60)
+        try:
+            purged = await asyncio.to_thread(
+                _purge_expired_inquiries, session_factory, retention_days
+            )
+            if purged:
+                logger.info("Purged %s expired public inquiries.", purged)
+        except SQLAlchemyError:
+            logger.exception("Could not purge expired public inquiries.")
+
+
 async def _refresh_public_history(
     session_factory: sessionmaker[Session],
     provider: CpcbPublicData,
@@ -103,10 +162,16 @@ def create_app(
         public_data_cache_seconds=base_settings.public_data_cache_seconds,
         public_data_stale_after_seconds=base_settings.public_data_stale_after_seconds,
         public_data_max_observations=base_settings.public_data_max_observations,
+        historical_data_cache_seconds=base_settings.historical_data_cache_seconds,
+        inquiry_retention_days=base_settings.inquiry_retention_days,
     )
     default_provider = CpcbPublicData(
         cache_seconds=app_settings.public_data_cache_seconds,
         stale_after_seconds=app_settings.public_data_stale_after_seconds,
+        max_observations=app_settings.public_data_max_observations,
+    )
+    default_historical_provider = NwdpHistoricalData(
+        cache_seconds=app_settings.historical_data_cache_seconds,
         max_observations=app_settings.public_data_max_observations,
     )
 
@@ -124,7 +189,19 @@ def create_app(
         app.state.session_factory = session_factory
         app.state.settings = app_settings
         provider = app.state.public_data_provider
+        historical_provider = app.state.historical_data_provider
         try:
+            try:
+                purged = await asyncio.to_thread(
+                    _purge_expired_inquiries,
+                    session_factory,
+                    app_settings.inquiry_retention_days,
+                )
+                if purged:
+                    logger.info("Purged %s expired public inquiries.", purged)
+            except SQLAlchemyError:
+                logger.exception("Could not purge expired public inquiries at startup.")
+
             try:
                 await asyncio.to_thread(
                     _refresh_public_snapshot, session_factory, provider
@@ -141,24 +218,36 @@ def create_app(
                     app_settings.public_data_cache_seconds,
                 )
             )
+            inquiry_cleanup_task = asyncio.create_task(
+                _purge_expired_inquiries_periodically(
+                    session_factory, app_settings.inquiry_retention_days
+                )
+            )
             app.state.public_data_refresh_task = refresh_task
+            app.state.inquiry_cleanup_task = inquiry_cleanup_task
             try:
                 yield
             finally:
                 refresh_task.cancel()
+                inquiry_cleanup_task.cancel()
                 try:
                     await refresh_task
                 except asyncio.CancelledError:
                     pass
+                try:
+                    await inquiry_cleanup_task
+                except asyncio.CancelledError:
+                    pass
         finally:
             provider.close()
+            historical_provider.close()
             engine.dispose()
 
     app = FastAPI(
         title="HydroNex API",
         description=(
-            "Public river-water observations fetched from CPCB RTWQMS. These are "
-            "not municipal pipeline or SCADA telemetry."
+            "Public CPCB RTWQMS observations with a separate, historical-only "
+            "CPCB/CWC surface-water fallback for territories without live observations."
         ),
         version="0.2.0",
         lifespan=lifespan,
@@ -167,6 +256,8 @@ def create_app(
     app.state.session_factory = session_factory
     app.state.engine = engine
     app.state.public_data_provider = default_provider
+    app.state.historical_data_provider = default_historical_provider
+    app.state.inquiry_rate_limiter = InquiryRateLimiter()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(app_settings.frontend_origins),
@@ -184,11 +275,26 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Database is unavailable.",
             ) from exc
-        return {"status": "ok", "database": "ok"}
+        source_status = app.state.public_data_provider.get_status()
+        return {
+            "status": "ok" if source_status["connection_status"] == "connected" else "degraded",
+            "database": "ok",
+            "public_source": source_status,
+        }
 
     @app.get("/public-monitoring/territories")
     def public_monitoring_territories():
         return list(INDIAN_TERRITORIES)
+
+    @app.get("/public-monitoring/historical/territories")
+    def historical_monitoring_territories(request: Request):
+        try:
+            return request.app.state.historical_data_provider.get_available_territories()
+        except HistoricalDataError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
 
     @app.get("/public-monitoring")
     def public_monitoring(
@@ -224,6 +330,62 @@ def create_app(
             ) from exc
         return monitoring_data
 
+    @app.get("/public-monitoring/historical")
+    def historical_public_monitoring(
+        request: Request,
+        territory: str = Query(min_length=1),
+        limit: int = Query(
+            default=app_settings.public_data_max_observations,
+            ge=1,
+            le=app_settings.public_data_max_observations,
+        ),
+        parameter: str | None = Query(default=None, min_length=1, max_length=120),
+        city: str | None = Query(default=None, min_length=1, max_length=120),
+        min_age_months: int | None = Query(default=None, ge=0, le=1200),
+        max_age_months: int | None = Query(default=None, ge=0, le=1200),
+    ):
+        if territory not in INDIAN_TERRITORIES:
+            raise HTTPException(
+                status_code=422,
+                detail="territory must be an Indian state or union territory name.",
+            )
+        try:
+            live_data = request.app.state.public_data_provider.get_data(territory, 1)
+        except PublicDataError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="CPCB coverage could not be verified; historical fallback was not served.",
+            ) from exc
+        if live_data["source"]["connection_status"] != "connected":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="CPCB coverage could not be refreshed; historical fallback was not served.",
+            )
+        if live_data["coverage"]["observation_count"] > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Historical fallback is available only when CPCB has no observations for the selected territory.",
+            )
+        try:
+            return request.app.state.historical_data_provider.get_data(
+                territory,
+                limit,
+                parameter,
+                city,
+                min_age_months,
+                max_age_months,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=str(exc),
+            ) from exc
+        except HistoricalDataError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+
     @app.get("/public-monitoring/history")
     def public_monitoring_history(
         db: DbSession,
@@ -255,7 +417,15 @@ def create_app(
         ]
 
     @app.post("/inquiries", status_code=status.HTTP_201_CREATED)
-    def create_inquiry(payload: InquiryCreate, db: DbSession):
+    def create_inquiry(request: Request, payload: InquiryCreate, db: DbSession):
+        client_id = request.client.host if request.client else "unknown"
+        retry_after = request.app.state.inquiry_rate_limiter.retry_after(client_id)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many inquiries. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
         inquiry = PublicInquiry(
             id=str(uuid4()),
             name=payload.name,

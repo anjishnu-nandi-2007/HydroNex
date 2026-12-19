@@ -13,14 +13,20 @@ import {
   Clock3,
   Database,
   MapPin,
+  Download,
   RefreshCw,
+  Search,
+  Star,
   Waves,
 } from 'lucide-react';
 import { useRouter } from '../../router/useRouter';
 import {
+  fetchHistoricalTerritories,
+  fetchHistoricalPublicMonitoring,
   fetchPublicTerritories,
   fetchPublicHistory,
   fetchPublicMonitoring,
+  HistoricalMonitoringResponse,
   PublicHistoryPoint,
   PublicMonitoringResponse,
   PublicObservation,
@@ -29,8 +35,22 @@ import {
 
 const INDIA_CENTER: [number, number] = [22.9, 79.0];
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+const HISTORICAL_AGE_RANGES = {
+  all: {},
+  '0-6': { minAgeMonths: 0, maxAgeMonths: 6 },
+  '0-12': { minAgeMonths: 0, maxAgeMonths: 12 },
+  '13-24': { minAgeMonths: 13, maxAgeMonths: 24 },
+  '25-36': { minAgeMonths: 25, maxAgeMonths: 36 },
+  '37-60': { minAgeMonths: 37, maxAgeMonths: 60 },
+  '61+': { minAgeMonths: 61 },
+} as const;
+type HistoricalAgeRange = keyof typeof HISTORICAL_AGE_RANGES;
 
 type PositionedStation = PublicStation & { latitude: number; longitude: number };
+
+function isHistoricalAgeRange(value: string): value is HistoricalAgeRange {
+  return Object.hasOwn(HISTORICAL_AGE_RANGES, value);
+}
 
 function formatTimestamp(value: string | null): string {
   if (!value) return 'No observation timestamp';
@@ -68,6 +88,70 @@ function isPhObservation(observation: PublicObservation): boolean {
   return /(^|[^a-z])ph([^a-z]|$)/i.test(
     `${observation.parameter} ${observation.parameter_code}`
   );
+}
+
+function getSavedStationFavorites(): string[] {
+  try {
+    const saved = window.localStorage.getItem('hydronex-favorite-stations');
+    const parsed: unknown = saved ? JSON.parse(saved) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((stationId): stationId is string => typeof stationId === 'string')
+      : [];
+  } catch (error) {
+    console.warn('Could not read saved HydroNex station favorites.', error);
+    return [];
+  }
+}
+
+function csvCell(value: string | number | null): string {
+  let text = value === null ? '' : String(value);
+  const trimmedText = text.trimStart();
+  if (
+    typeof value === 'string' &&
+    ['=', '+', '-', '@'].some((prefix) => trimmedText.startsWith(prefix))
+  ) {
+    text = `'${text}`;
+  }
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function downloadObservationsCsv(
+  rows: Array<{ station: PublicStation; observation: PublicObservation }>,
+  territory: string
+): void {
+  const headers = [
+    'Station',
+    'Station code',
+    'Territory',
+    'Parameter',
+    'Parameter code',
+    'Value',
+    'Unit',
+    'Measured at',
+    'Freshness',
+  ];
+  const csvRows = rows.map(({ station, observation }) => [
+    station.name,
+    station.station_code,
+    station.territory,
+    observation.parameter,
+    observation.parameter_code,
+    observation.value,
+    observation.unit,
+    observation.observed_at,
+    observation.freshness,
+  ]);
+  const csv = [headers, ...csvRows]
+    .map((row) => row.map(csvCell).join(','))
+    .join('\r\n');
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `hydronex-observations-${territory || 'india'}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 const PARAMETER_GROUPS = [
@@ -113,18 +197,25 @@ const ObservationTrendChart: React.FC<{
   const values = usablePoints.map((point) => point.value);
   const min = Math.min(...values);
   const max = Math.max(...values);
-  const range = max - min || 1;
+  const rawRange = max - min;
+  const paddingValue = rawRange === 0 ? Math.abs(min) * 0.05 || 1 : rawRange * 0.05;
+  const axisMin = min - paddingValue;
+  const axisMax = max + paddingValue;
+  const axisRange = axisMax - axisMin;
   const width = 760;
-  const height = 220;
-  const padding = 28;
+  const height = 260;
+  const leftPadding = 76;
+  const rightPadding = 20;
+  const topPadding = 16;
+  const bottomPadding = 32;
   const coordinates = usablePoints.map((point, index) => {
     const x =
-      padding +
-      (index / (usablePoints.length - 1)) * (width - padding * 2);
+      leftPadding +
+      (index / (usablePoints.length - 1)) * (width - leftPadding - rightPadding);
     const y =
       height -
-      padding -
-      ((point.value - min) / range) * (height - padding * 2);
+      bottomPadding -
+      ((point.value - axisMin) / axisRange) * (height - topPadding - bottomPadding);
     return { x, y };
   });
   const polyline = coordinates.map(({ x, y }) => `${x},${y}`).join(' ');
@@ -141,25 +232,47 @@ const ObservationTrendChart: React.FC<{
       </div>
       <svg
         role="img"
-        aria-label={`${parameter} measurements over time`}
+        aria-label={`${parameter} measurements over time, ${usablePoints.length} observations`}
         viewBox={`0 0 ${width} ${height}`}
-        className="h-56 w-full"
+        className="h-64 w-full"
         preserveAspectRatio="none"
       >
         {[0, 1, 2, 3].map((line) => {
-          const y = padding + (line / 3) * (height - padding * 2);
+          const ratio = line / 3;
+          const y = topPadding + ratio * (height - topPadding - bottomPadding);
+          const tickValue = axisMax - ratio * axisRange;
           return (
-            <line
-              key={line}
-              x1={padding}
-              x2={width - padding}
-              y1={y}
-              y2={y}
-              stroke="#203C58"
-              strokeDasharray="4 5"
-            />
+            <g key={line}>
+              <line
+                x1={leftPadding}
+                x2={width - rightPadding}
+                y1={y}
+                y2={y}
+                stroke="#203C58"
+                strokeDasharray="4 5"
+              />
+              <text
+                x={leftPadding - 8}
+                y={y + 4}
+                fill="#91A6C2"
+                fontSize="11"
+                textAnchor="end"
+              >
+                {tickValue.toLocaleString(undefined, { maximumFractionDigits: 3 })}
+              </text>
+            </g>
           );
         })}
+        <text
+          x="12"
+          y={height / 2}
+          fill="#91A6C2"
+          fontSize="11"
+          textAnchor="middle"
+          transform={`rotate(-90 12 ${height / 2})`}
+        >
+          {parameter}{unit && unit !== '---' ? ` (${unit})` : ''}
+        </text>
         <polyline
           points={polyline}
           fill="none"
@@ -176,10 +289,43 @@ const ObservationTrendChart: React.FC<{
           </circle>
         ))}
       </svg>
-      <div className="flex justify-between gap-4 text-[11px] text-[#91A6C2]">
-        <span>{formatTimestamp(usablePoints[0].observed_at)}</span>
-        <span>{formatTimestamp(usablePoints[usablePoints.length - 1].observed_at)}</span>
+      <div className="flex flex-wrap justify-between gap-2 text-[11px] text-[#91A6C2]">
+        <span>Measurement time (local)</span>
+        <span>
+          First measurement: {formatTimestamp(usablePoints[0].observed_at)}
+        </span>
+        <span className="text-right">
+          Latest measurement: {formatTimestamp(usablePoints[usablePoints.length - 1].observed_at)}
+        </span>
       </div>
+      <details className="mt-3 border-t border-[#203C58] pt-3">
+        <summary className="cursor-pointer text-xs text-[#00E5FF]">
+          View exact observations
+        </summary>
+        <div className="mt-3 max-h-64 overflow-auto">
+          <table className="w-full text-left text-xs">
+            <caption className="sr-only">{parameter} stored observations</caption>
+            <thead className="sticky top-0 bg-[#091426] text-[#91A6C2]">
+              <tr>
+                <th scope="col" className="px-3 py-2">Measured at</th>
+                <th scope="col" className="px-3 py-2">Value{unit && unit !== '---' ? ` (${unit})` : ''}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {usablePoints.map((point) => (
+                <tr key={`${point.station_id}-${point.parameter_code}-${point.observed_at}`}>
+                  <td className="border-t border-[#203C58]/70 px-3 py-2">
+                    {formatTimestamp(point.observed_at)}
+                  </td>
+                  <td className="border-t border-[#203C58]/70 px-3 py-2 font-mono-num">
+                    {point.value.toLocaleString(undefined, { maximumFractionDigits: 6 })}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
     </div>
   );
 };
@@ -269,8 +415,22 @@ export const PublicDataDashboard: React.FC = () => {
     territories?: string[];
     error?: string;
   }>({});
+  const [historicalTerritoriesResult, setHistoricalTerritoriesResult] = useState<{
+    territories?: string[];
+    error?: string;
+  }>({});
   const [selectedStationId, setSelectedStationId] = useState('');
   const [selectedParameterCode, setSelectedParameterCode] = useState('');
+  const [stationSearch, setStationSearch] = useState('');
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [favoriteStationIds, setFavoriteStationIds] = useState<string[]>(
+    getSavedStationFavorites
+  );
+  const [historyDays, setHistoryDays] = useState(90);
+  const [historicalParameter, setHistoricalParameter] = useState('');
+  const [historicalCity, setHistoricalCity] = useState('');
+  const [historicalAgeRange, setHistoricalAgeRange] =
+    useState<HistoricalAgeRange>('all');
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [monitoringResult, setMonitoringResult] = useState<{
     key: string;
@@ -283,8 +443,43 @@ export const PublicDataDashboard: React.FC = () => {
   const error =
     monitoringResult.key === requestKey ? monitoringResult.error ?? null : null;
   const loading = monitoringResult.key !== requestKey;
+  const historicalFilters = useMemo(() => {
+    const ageFilter = HISTORICAL_AGE_RANGES[historicalAgeRange];
+    return {
+      ...(historicalParameter ? { parameter: historicalParameter } : {}),
+      ...(historicalCity ? { city: historicalCity } : {}),
+      ...ageFilter,
+    };
+  }, [historicalAgeRange, historicalCity, historicalParameter]);
+  const historicalRequestKey = [
+    territory,
+    refreshVersion,
+    historicalParameter,
+    historicalCity,
+    historicalAgeRange,
+  ].join(':');
+  const [historicalResult, setHistoricalResult] = useState<{
+    key: string;
+    data?: HistoricalMonitoringResponse;
+    error?: string;
+  }>({ key: '' });
+  const historicalData =
+    historicalResult.key === historicalRequestKey
+      ? historicalResult.data ?? null
+      : null;
+  const historicalError =
+    historicalResult.key === historicalRequestKey
+      ? historicalResult.error ?? null
+      : null;
+  const historicalLoading =
+    Boolean(territory && data?.coverage.observation_count === 0) &&
+    historicalResult.key !== historicalRequestKey;
+  const showHistorical =
+    Boolean(territory && data?.coverage.observation_count === 0);
   const territoryListLoading =
     territoryResult.territories === undefined && territoryResult.error === undefined;
+  const liveCoveredTerritories =
+    monitoringResult.data?.coverage.covered_territories;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -303,6 +498,33 @@ export const PublicDataDashboard: React.FC = () => {
               requestError instanceof Error
                 ? requestError.message
                 : 'Unable to load Indian territories.',
+          });
+        }
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    fetchHistoricalTerritories(controller.signal)
+      .then((response) => {
+        if (active) setHistoricalTerritoriesResult({ territories: response });
+      })
+      .catch((requestError: unknown) => {
+        if (
+          active &&
+          !(requestError instanceof DOMException && requestError.name === 'AbortError')
+        ) {
+          setHistoricalTerritoriesResult({
+            error:
+              requestError instanceof Error
+                ? requestError.message
+                : 'Unable to load historical coverage.',
           });
         }
       });
@@ -339,12 +561,58 @@ export const PublicDataDashboard: React.FC = () => {
   }, [territory, refreshVersion, requestKey]);
 
   useEffect(() => {
+    if (!territory || !data || data.coverage.observation_count > 0) return;
+    const controller = new AbortController();
+    let active = true;
+    fetchHistoricalPublicMonitoring(
+      territory,
+      controller.signal,
+      historicalFilters
+    )
+      .then((response) => {
+        if (active) {
+          setHistoricalResult({ key: historicalRequestKey, data: response });
+        }
+      })
+      .catch((requestError: unknown) => {
+        if (
+          active &&
+          !(requestError instanceof DOMException && requestError.name === 'AbortError')
+        ) {
+          setHistoricalResult({
+            key: historicalRequestKey,
+            error:
+              requestError instanceof Error
+                ? requestError.message
+                : 'Unable to load historical public monitoring data.',
+          });
+        }
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [data, historicalFilters, historicalRequestKey, requestKey, territory]);
+
+  useEffect(() => {
     const timer = window.setInterval(
       () => setRefreshVersion((version) => version + 1),
       REFRESH_INTERVAL_MS
     );
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'hydronex-favorite-stations',
+        JSON.stringify(favoriteStationIds)
+      );
+    } catch (error) {
+      console.warn('Could not save HydroNex station favorites.', error);
+    }
+  }, [favoriteStationIds]);
 
   const observations = useMemo(
     () =>
@@ -362,12 +630,27 @@ export const PublicDataDashboard: React.FC = () => {
   const coveredTerritoryCount = data?.coverage.covered_territories.length ?? 0;
   const territoryOptions = useMemo(() => {
     const territories = territoryResult.territories ?? [];
-    const covered = new Set(data?.coverage.covered_territories ?? []);
+    const covered = new Set(liveCoveredTerritories ?? []);
+    const historical = new Set(
+      historicalTerritoriesResult.territories ?? []
+    );
     return [
       ...territories.filter((name) => covered.has(name)),
-      ...territories.filter((name) => !covered.has(name)),
+      ...territories.filter((name) => !covered.has(name) && historical.has(name)),
+      ...territories.filter((name) => !covered.has(name) && !historical.has(name)),
     ];
-  }, [data?.coverage.covered_territories, territoryResult.territories]);
+  }, [
+    liveCoveredTerritories,
+    historicalTerritoriesResult.territories,
+    territoryResult.territories,
+  ]);
+  const historicalOptions =
+    historicalResult.data?.coverage.selected_territory === territory
+      ? historicalResult.data.coverage
+      : null;
+  const historicalAvailableParameters =
+    historicalOptions?.available_parameters ?? [];
+  const historicalAvailableCities = historicalOptions?.available_cities ?? [];
   const connectionIsStale = data?.source.connection_status === 'stale-cache';
   const phAlerts = useMemo(
     () =>
@@ -384,9 +667,19 @@ export const PublicDataDashboard: React.FC = () => {
       }),
     [data]
   );
+  const filteredStations = useMemo(() => {
+    const normalizedSearch = stationSearch.trim().toLocaleLowerCase();
+    return (data?.stations ?? []).filter((station) => {
+      if (favoritesOnly && !favoriteStationIds.includes(station.id)) return false;
+      if (!normalizedSearch) return true;
+      return `${station.name} ${station.station_code ?? ''} ${station.territory}`
+        .toLocaleLowerCase()
+        .includes(normalizedSearch);
+    });
+  }, [data?.stations, favoriteStationIds, favoritesOnly, stationSearch]);
   const selectedStation =
-    data?.stations.find((station) => station.id === selectedStationId) ??
-    data?.stations[0] ??
+    filteredStations.find((station) => station.id === selectedStationId) ??
+    filteredStations[0] ??
     null;
   const firstWaterQualityObservation = selectedStation?.observations.find(
     (observation) => PARAMETER_GROUPS.some((group) => group.matches(observation))
@@ -400,7 +693,7 @@ export const PublicDataDashboard: React.FC = () => {
   const activeParameterCode = selectedObservation?.parameter_code ?? '';
   const historyKey =
     selectedStation && activeParameterCode
-      ? `${selectedStation.id}:${activeParameterCode}:${refreshVersion}`
+      ? `${selectedStation.id}:${activeParameterCode}:${historyDays}:${refreshVersion}`
       : '';
   const [historyResult, setHistoryResult] = useState<{
     key: string;
@@ -415,7 +708,7 @@ export const PublicDataDashboard: React.FC = () => {
     fetchPublicHistory(
       selectedStation.id,
       activeParameterCode,
-      90,
+      historyDays,
       controller.signal
     )
       .then((points) => {
@@ -437,7 +730,15 @@ export const PublicDataDashboard: React.FC = () => {
       active = false;
       controller.abort();
     };
-  }, [selectedStation, activeParameterCode, historyKey]);
+  }, [selectedStation, activeParameterCode, historyDays, historyKey]);
+
+  const toggleFavorite = (stationId: string) => {
+    setFavoriteStationIds((current) =>
+      current.includes(stationId)
+        ? current.filter((favoriteId) => favoriteId !== stationId)
+        : [...current, stationId]
+    );
+  };
 
   const historyPoints =
     historyResult.key === historyKey ? historyResult.points ?? [] : [];
@@ -518,17 +819,33 @@ export const PublicDataDashboard: React.FC = () => {
               id="territory-select"
               value={territory}
               disabled={territoryListLoading || Boolean(territoryResult.error)}
-              onChange={(event) => setTerritory(event.target.value)}
+              onChange={(event) => {
+                setHistoricalParameter('');
+                setHistoricalCity('');
+                setHistoricalAgeRange('all');
+                setTerritory(event.target.value);
+              }}
               className="max-w-[260px] rounded-lg border border-[#203C58] bg-[#091426] px-3 py-2 text-sm text-[#F2F7FF] outline-none focus:border-[#00E5FF]"
             >
               <option value="">All India</option>
               {territoryOptions.map((name) => {
-                const count = data?.coverage.covered_territories.includes(name)
-                  ? 'covered'
-                  : 'no feed';
+                const hasLiveData = liveCoveredTerritories?.includes(name) ?? false;
+                const hasHistoricalData =
+                  historicalTerritoriesResult.territories?.includes(name) ?? false;
+                const status = !liveCoveredTerritories
+                  ? 'checking'
+                  : hasLiveData
+                    ? 'CPCB live'
+                    : hasHistoricalData
+                    ? 'historical data'
+                      : historicalTerritoriesResult.error
+                        ? 'coverage unknown'
+                        : historicalTerritoriesResult.territories
+                          ? 'no known feed'
+                          : 'checking';
                 return (
                   <option key={name} value={name}>
-                    {name} · {count}
+                    {name} · {status}
                   </option>
                 );
               })}
@@ -739,62 +1056,74 @@ export const PublicDataDashboard: React.FC = () => {
 
             {territorySummaries.length > 0 && (
               <section className="space-y-4">
-                <div>
-                  <h2 className="font-display text-lg font-semibold">
+                <details className="rounded-xl border border-[#203C58] bg-[#091426]">
+                  <summary className="cursor-pointer p-4 font-display text-sm font-semibold text-[#F2F7FF]">
                     Territory parameter summaries
-                  </h2>
-                  <p className="mt-1 text-xs text-[#91A6C2]">
-                    Raw values from the current CPCB response, not a water-quality or safety
-                    rating. Null values are excluded.
-                  </p>
-                </div>
-                <div className="grid gap-4 xl:grid-cols-2">
-                  {territorySummaries.map((summary) => (
-                    <article
-                      key={summary.name}
-                      className="rounded-xl border border-[#203C58] bg-[#0D1B2E] p-4"
-                    >
-                      <h3 className="font-display text-sm font-semibold">
-                        {summary.name}
-                        <span className="ml-2 text-xs font-normal text-[#91A6C2]">
-                          {summary.stations.length} stations
-                        </span>
-                      </h3>
-                      <div className="mt-3 grid gap-3 sm:grid-cols-3">
-                        {summary.parameters.map((parameter) => (
-                          <div
-                            key={parameter.key}
-                            className="rounded-lg border border-[#203C58]/80 bg-[#091426] p-3"
-                          >
-                            <div className="text-xs text-[#91A6C2]">{parameter.label}</div>
-                            {parameter.mixedUnits ? (
-                              <div className="mt-2 text-sm text-[#91A6C2]">
-                                Units differ; aggregate omitted
-                              </div>
-                            ) : parameter.average === null ? (
-                              <div className="mt-2 text-sm text-[#91A6C2]">No source values</div>
-                            ) : (
-                              <>
-                                <div className="mt-2 text-sm font-semibold text-[#F2F7FF]">
-                                  Avg {parameter.average.toLocaleString(undefined, { maximumFractionDigits: 3 })}
-                                  {parameter.unit ? ` ${parameter.unit}` : ''}
-                                </div>
+                    <span className="ml-2 font-sans text-xs font-normal text-[#91A6C2]">
+                      {territorySummaries.length} {territorySummaries.length === 1 ? 'territory' : 'territories'}
+                    </span>
+                  </summary>
+                  <div className="space-y-4 border-t border-[#203C58] p-4">
+                    <p className="text-xs text-[#91A6C2]">
+                      Raw values from the current CPCB response, not a water-quality or safety
+                      rating. Null values are excluded.
+                    </p>
+                    <div className="grid gap-4 xl:grid-cols-2">
+                      {territorySummaries.map((summary) => (
+                        <article
+                          key={summary.name}
+                          className="rounded-xl border border-[#203C58] bg-[#0D1B2E] p-4"
+                        >
+                          <h3 className="font-display text-sm font-semibold">
+                            {summary.name}
+                            <span className="ml-2 text-xs font-normal text-[#91A6C2]">
+                              {summary.stations.length} stations
+                            </span>
+                          </h3>
+                          <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                            {summary.parameters.map((parameter) => (
+                              <div
+                                key={parameter.key}
+                                className="rounded-lg border border-[#203C58]/80 bg-[#091426] p-3"
+                              >
+                                <div className="text-xs text-[#91A6C2]">{parameter.label}</div>
+                                {parameter.mixedUnits ? (
+                                  <div className="mt-2 text-sm text-[#91A6C2]">
+                                    Units differ; aggregate omitted
+                                  </div>
+                                ) : parameter.average === null ? (
+                                  <div className="mt-2 text-sm text-[#91A6C2]">No source values</div>
+                                ) : (
+                                  <>
+                                    <div className="mt-2 text-sm font-semibold text-[#F2F7FF]">
+                                      Avg {parameter.average.toLocaleString(undefined, { maximumFractionDigits: 3 })}
+                                      {parameter.unit ? ` ${parameter.unit}` : ''}
+                                    </div>
+                                    <div className="mt-1 text-[11px] text-[#91A6C2]">
+                                      Min {parameter.min?.toLocaleString(undefined, { maximumFractionDigits: 3 })} · Max {parameter.max?.toLocaleString(undefined, { maximumFractionDigits: 3 })}
+                                      {parameter.unit ? ` ${parameter.unit}` : ''}
+                                    </div>
+                                  </>
+                                )}
                                 <div className="mt-1 text-[11px] text-[#91A6C2]">
-                                  Min {parameter.min?.toLocaleString(undefined, { maximumFractionDigits: 3 })} · Max {parameter.max?.toLocaleString(undefined, { maximumFractionDigits: 3 })}
-                                  {parameter.unit ? ` ${parameter.unit}` : ''}
+                                  {parameter.values.length} of {summary.stations.length} stations
                                 </div>
-                              </>
-                            )}
-                            <div className="mt-1 text-[11px] text-[#91A6C2]">
-                              {parameter.values.length} of {summary.stations.length} stations
-                            </div>
+                              </div>
+                            ))}
                           </div>
-                        ))}
-                      </div>
-                    </article>
-                  ))}
-                </div>
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+                </details>
               </section>
+            )}
+
+            {data.stations.length > 0 && !selectedStation && (
+              <div role="status" className="rounded-xl border border-[#203C58] bg-[#0D1B2E] p-5 text-sm text-[#C7D6EA]">
+                No stations match these search and favorite filters. Clear the search or turn off
+                favorites-only to see stations.
+              </div>
             )}
 
             {data.stations.length > 0 && selectedStation && (
@@ -806,20 +1135,68 @@ export const PublicDataDashboard: React.FC = () => {
                       Individual values exactly as published for a selected river station.
                     </p>
                   </div>
-                  <label className="flex flex-col gap-1 text-xs text-[#91A6C2]">
-                    Station
-                    <select
-                      value={selectedStation.id}
-                      onChange={(event) => setSelectedStationId(event.target.value)}
-                      className="min-w-[280px] max-w-full rounded-lg border border-[#203C58] bg-[#091426] px-3 py-2 text-sm text-[#F2F7FF] outline-none focus:border-[#00E5FF]"
+                  <div className="flex flex-wrap items-end gap-3">
+                    <label className="flex flex-col gap-1 text-xs text-[#91A6C2]">
+                      Search stations
+                      <span className="flex items-center gap-2 rounded-lg border border-[#203C58] bg-[#091426] px-3">
+                        <Search aria-hidden="true" className="h-4 w-4 text-[#91A6C2]" />
+                        <input
+                          type="search"
+                          value={stationSearch}
+                          onChange={(event) => setStationSearch(event.target.value)}
+                          placeholder="Name, code, or area"
+                          className="w-44 bg-transparent py-2 text-sm text-[#F2F7FF] outline-none placeholder:text-[#91A6C2]"
+                        />
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      aria-pressed={favoritesOnly}
+                      onClick={() => setFavoritesOnly((enabled) => !enabled)}
+                      className={`rounded-lg border px-3 py-2 text-sm ${
+                        favoritesOnly
+                          ? 'border-[#00E5FF] text-[#00E5FF]'
+                          : 'border-[#203C58] text-[#C7D6EA]'
+                      }`}
                     >
-                      {data.stations.map((station) => (
-                        <option key={station.id} value={station.id}>
-                          {station.name} · {station.territory}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      Favorites only
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={favoriteStationIds.includes(selectedStation.id)}
+                      aria-label={
+                        favoriteStationIds.includes(selectedStation.id)
+                          ? 'Remove selected station from favorites'
+                          : 'Add selected station to favorites'
+                      }
+                      onClick={() => toggleFavorite(selectedStation.id)}
+                      className="inline-flex items-center gap-2 rounded-lg border border-[#203C58] px-3 py-2 text-sm text-[#C7D6EA]"
+                    >
+                      <Star
+                        aria-hidden="true"
+                        className={`h-4 w-4 ${
+                          favoriteStationIds.includes(selectedStation.id)
+                            ? 'fill-[#FFC247] text-[#FFC247]'
+                            : ''
+                        }`}
+                      />
+                      {favoriteStationIds.includes(selectedStation.id) ? 'Favorited' : 'Favorite'}
+                    </button>
+                    <label className="flex flex-col gap-1 text-xs text-[#91A6C2]">
+                      Station ({filteredStations.length})
+                      <select
+                        value={selectedStation.id}
+                        onChange={(event) => setSelectedStationId(event.target.value)}
+                        className="min-w-[240px] max-w-full rounded-lg border border-[#203C58] bg-[#091426] px-3 py-2 text-sm text-[#F2F7FF] outline-none focus:border-[#00E5FF]"
+                      >
+                        {filteredStations.map((station) => (
+                          <option key={station.id} value={station.id}>
+                            {station.name} · {station.territory}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
                 </div>
 
                     <div className="rounded-xl border border-[#203C58] bg-[#0D1B2E] p-5">
@@ -833,20 +1210,34 @@ export const PublicDataDashboard: React.FC = () => {
                             published and are not a safety assessment.
                           </p>
                         </div>
-                        <label className="flex flex-col gap-1 text-xs text-[#91A6C2]">
-                          Parameter
-                          <select
-                            value={activeParameterCode}
-                            onChange={(event) => setSelectedParameterCode(event.target.value)}
-                            className="min-w-[220px] rounded-lg border border-[#203C58] bg-[#091426] px-3 py-2 text-sm text-[#F2F7FF] outline-none focus:border-[#00E5FF]"
-                          >
-                            {selectedStation.observations.map((observation) => (
-                              <option key={observation.parameter_code} value={observation.parameter_code}>
-                                {observation.parameter}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
+                        <div className="flex flex-wrap gap-3">
+                          <label className="flex flex-col gap-1 text-xs text-[#91A6C2]">
+                            Parameter
+                            <select
+                              value={activeParameterCode}
+                              onChange={(event) => setSelectedParameterCode(event.target.value)}
+                              className="min-w-[220px] rounded-lg border border-[#203C58] bg-[#091426] px-3 py-2 text-sm text-[#F2F7FF] outline-none focus:border-[#00E5FF]"
+                            >
+                              {selectedStation.observations.map((observation) => (
+                                <option key={observation.parameter_code} value={observation.parameter_code}>
+                                  {observation.parameter}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="flex flex-col gap-1 text-xs text-[#91A6C2]">
+                            History window
+                            <select
+                              value={historyDays}
+                              onChange={(event) => setHistoryDays(Number(event.target.value))}
+                              className="rounded-lg border border-[#203C58] bg-[#091426] px-3 py-2 text-sm text-[#F2F7FF] outline-none focus:border-[#00E5FF]"
+                            >
+                              <option value={30}>Last 30 days</option>
+                              <option value={90}>Last 90 days</option>
+                              <option value={365}>Last year</option>
+                            </select>
+                          </label>
+                        </div>
                       </div>
                       {historyError ? (
                         <div role="alert" className="rounded-lg border border-[#FF416C]/40 p-4 text-sm text-[#FF8AA5]">
@@ -901,12 +1292,223 @@ export const PublicDataDashboard: React.FC = () => {
               </section>
             )}
 
-            {data.coverage.station_count === 0 && (
+            {territory && data.coverage.observation_count === 0 && (
               <div className="rounded-xl border border-[#203C58] bg-[#0D1B2E] p-5 text-sm text-[#C7D6EA]">
-                The currently published CPCB RTWQMS dataset contains no stations for{' '}
-                <strong className="text-[#F2F7FF]">{territory}</strong>. This is a source-coverage
-                gap, not evidence that the region has no monitoring elsewhere.
+                The current CPCB response has no observations for{' '}
+                <strong className="text-[#F2F7FF]">{territory}</strong>. Historical manual
+                measurements, when available, are shown separately below and are never treated
+                as live data.
               </div>
+            )}
+
+            {showHistorical && (
+              <section
+                aria-label="Historical water-quality measurements"
+                className="space-y-4 rounded-xl border border-[#FFC247]/50 bg-[#0D1B2E] p-5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-semibold uppercase tracking-wider text-[#FFC247]">
+                      Historical only · not live
+                    </div>
+                    <h2 className="mt-1 font-display text-lg font-semibold">
+                      Manual surface-water measurements · {territory}
+                    </h2>
+                    <p className="mt-2 max-w-3xl text-xs leading-relaxed text-[#C7D6EA]">
+                      These are dated CPCB/CWC records published through NWDP, not current sensor
+                      readings. Each age is calculated from its measurement date. Manual sampling
+                      dates may differ from the date a dataset was uploaded.
+                    </p>
+                  </div>
+                  {historicalData && (
+                    <a
+                      href={historicalData.source.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-xs text-[#00E5FF] underline underline-offset-4"
+                    >
+                      Open NWDP catalog
+                    </a>
+                  )}
+                </div>
+
+                {historicalLoading && (
+                  <div role="status" className="rounded-lg border border-[#203C58] p-4 text-sm text-[#91A6C2]">
+                    Checking dated public records for {territory}…
+                  </div>
+                )}
+                {historicalError && (
+                  <div role="alert" className="rounded-lg border border-[#FF416C]/40 p-4 text-sm text-[#FF8AA5]">
+                    Historical records could not be loaded: {historicalError}
+                  </div>
+                )}
+                {historicalData?.source.warnings.length ? (
+                  <div role="status" className="rounded-lg border border-[#FFC247]/30 p-3 text-xs text-[#FFC247]">
+                    Some public datasets could not be refreshed; this historical result may be
+                    incomplete.
+                  </div>
+                ) : null}
+                {historicalData?.coverage.truncated && (
+                  <div role="status" className="text-xs text-[#FFC247]">
+                    {historicalData.coverage.source_truncated
+                      ? 'The source snapshot exceeded its processing limit; some source records may not be searchable.'
+                      : `The filtered response is capped at ${historicalData.coverage.observation_count.toLocaleString()} rows; add filters to narrow the results.`}
+                  </div>
+                )}
+
+                {historicalOptions && (
+                  <div className="space-y-3 rounded-lg border border-[#203C58] bg-[#091426] p-4">
+                    <div className="grid gap-3 md:grid-cols-3">
+                      <label className="space-y-1 text-xs text-[#91A6C2]">
+                        <span>Parameter</span>
+                        <select
+                          aria-label="Filter historical measurements by parameter"
+                          value={historicalParameter}
+                          onChange={(event) => setHistoricalParameter(event.target.value)}
+                          className="w-full rounded-lg border border-[#203C58] bg-[#0D1B2E] px-3 py-2 text-sm text-[#F2F7FF] outline-none focus:border-[#00E5FF]"
+                        >
+                          <option value="">All parameters</option>
+                          {historicalAvailableParameters.map((parameter) => (
+                            <option key={parameter} value={parameter}>
+                              {parameter}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="space-y-1 text-xs text-[#91A6C2]">
+                        <span>City / district (as published)</span>
+                        <select
+                          aria-label="Filter historical measurements by city or district"
+                          value={historicalCity}
+                          onChange={(event) => setHistoricalCity(event.target.value)}
+                          className="w-full rounded-lg border border-[#203C58] bg-[#0D1B2E] px-3 py-2 text-sm text-[#F2F7FF] outline-none focus:border-[#00E5FF]"
+                        >
+                          <option value="">All cities / districts</option>
+                          {historicalAvailableCities.map((city) => (
+                            <option key={city} value={city}>
+                              {city}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="space-y-1 text-xs text-[#91A6C2]">
+                        <span>Measurement age</span>
+                        <select
+                          aria-label="Filter historical measurements by age"
+                          value={historicalAgeRange}
+                          onChange={(event) => {
+                            if (isHistoricalAgeRange(event.target.value)) {
+                              setHistoricalAgeRange(event.target.value);
+                            }
+                          }}
+                          className="w-full rounded-lg border border-[#203C58] bg-[#0D1B2E] px-3 py-2 text-sm text-[#F2F7FF] outline-none focus:border-[#00E5FF]"
+                        >
+                          <option value="all">Any age</option>
+                          <option value="0-6">Up to 6 months</option>
+                          <option value="0-12">Up to 1 year</option>
+                          <option value="13-24">1–2 years</option>
+                          <option value="25-36">2–3 years</option>
+                          <option value="37-60">3–5 years</option>
+                          <option value="61+">Over 5 years</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-[#91A6C2]">
+                        {historicalData
+                          ? `Showing ${historicalData.coverage.observation_count.toLocaleString()} of ${historicalData.coverage.matching_observation_count.toLocaleString()} matching measurements`
+                          : 'Updating filtered measurements…'}
+                      </span>
+                      {(historicalParameter ||
+                        historicalCity ||
+                        historicalAgeRange !== 'all') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHistoricalParameter('');
+                            setHistoricalCity('');
+                            setHistoricalAgeRange('all');
+                          }}
+                          className="text-[#00E5FF] underline underline-offset-4"
+                        >
+                          Clear filters
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {historicalData &&
+                  historicalData.coverage.observation_count === 0 && (
+                    <div className="rounded-lg border border-[#203C58] p-4 text-sm text-[#91A6C2]">
+                      {historicalData.coverage.matching_observation_count === 0 &&
+                      (historicalParameter ||
+                        historicalCity ||
+                        historicalAgeRange !== 'all')
+                        ? 'No historical measurements match these filters. Try changing or clearing the filters.'
+                        : 'No usable dated manual surface-water measurements were found for this area.'}
+                    </div>
+                  )}
+
+                {historicalData && historicalData.coverage.observation_count > 0 && (
+                  <div className="max-h-[460px] overflow-auto rounded-lg border border-[#203C58]">
+                    <table className="w-full min-w-[760px] text-left text-xs">
+                      <thead className="sticky top-0 bg-[#091426] text-[#91A6C2]">
+                        <tr>
+                          <th className="px-4 py-3 font-medium">Station / parameter</th>
+                          <th className="px-4 py-3 font-medium">Recorded value</th>
+                          <th className="px-4 py-3 font-medium">Measured at</th>
+                          <th className="px-4 py-3 font-medium">Age / source</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {historicalData.stations.flatMap((station) =>
+                          station.observations.map((observation) => (
+                            <tr
+                              key={observation.id}
+                              className="border-t border-[#203C58]/70"
+                            >
+                              <td className="px-4 py-3">
+                                <div className="font-medium text-[#F2F7FF]">{station.name}</div>
+                                <div className="mt-1 text-[#91A6C2]">
+                                  {observation.parameter}
+                                </div>
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-3 font-mono-num text-[#C7D6EA]">
+                                {observation.display_value}
+                                {observation.unit ? ` ${observation.unit}` : ''}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-3 text-[#C7D6EA]">
+                                {formatTimestamp(observation.observed_at)}
+                              </td>
+                              <td className="px-4 py-3">
+                                <div className="font-semibold text-[#FFC247]">
+                                  {observation.age_label}
+                                </div>
+                                <a
+                                  href={observation.source_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="mt-1 inline-block text-[#00E5FF] underline underline-offset-4"
+                                >
+                                  {observation.source_name} · manual
+                                </a>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {historicalData && (
+                  <p className="text-[11px] text-[#91A6C2]">
+                    Retrieved {formatTimestamp(historicalData.source.retrieved_at)} ·{' '}
+                    {historicalData.coverage.station_count} stations ·{' '}
+                    {historicalData.coverage.observation_count} measurements
+                  </p>
+                )}
+              </section>
             )}
 
             <section className="grid gap-5 xl:grid-cols-[1.1fr_0.9fr]">
@@ -939,12 +1541,23 @@ export const PublicDataDashboard: React.FC = () => {
               </div>
 
               <div className="overflow-hidden rounded-xl border border-[#203C58] bg-[#0D1B2E]">
-                <div className="border-b border-[#203C58] px-5 py-4">
-                  <h2 className="font-display font-semibold">Latest source readings</h2>
-                  <p className="mt-1 text-xs text-[#91A6C2]">
-                    Parameters are shown as published; no composite water-quality or safety score
-                    is inferred.
-                  </p>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#203C58] px-5 py-4">
+                  <div>
+                    <h2 className="font-display font-semibold">Latest source readings</h2>
+                    <p className="mt-1 text-xs text-[#91A6C2]">
+                      Parameters are shown as published; no composite water-quality or safety score
+                      is inferred.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => downloadObservationsCsv(observations, territory)}
+                    disabled={observations.length === 0}
+                    className="inline-flex items-center gap-2 rounded-lg border border-[#203C58] px-3 py-2 text-xs text-[#C7D6EA] hover:border-[#00E5FF]/70 disabled:opacity-50"
+                  >
+                    <Download aria-hidden="true" className="h-4 w-4" />
+                    Export CSV ({observations.length})
+                  </button>
                 </div>
                 <div className="max-h-[420px] overflow-auto">
                   {observations.length === 0 ? (

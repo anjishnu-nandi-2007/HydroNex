@@ -63,8 +63,8 @@ export const FeaturesPage: React.FC = () => {
         </h2>
         <p className="mt-2 text-sm leading-relaxed text-[#C7D6EA]">
           Municipal pipeline GIS, flow and pressure telemetry, SCADA controls, leak detection,
-          incident workflows,           drinking-water safety certification, pipeline telemetry, and SCADA controls are
-          not part of this public river-monitoring integration.
+          incident workflows, and drinking-water safety certification are not part of this public
+          river-monitoring integration.
         </p>
       </section>
 

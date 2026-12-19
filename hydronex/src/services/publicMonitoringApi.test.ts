@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   fetchPublicHistory,
+  fetchHistoricalPublicMonitoring,
+  fetchHistoricalTerritories,
   fetchPublicMonitoring,
   fetchPublicTerritories,
   submitInquiry,
@@ -121,6 +123,83 @@ describe('fetchPublicHistory', () => {
     ).resolves.toEqual(history);
     expect(String(fetchMock.mock.calls[0][0])).toBe(
       'http://localhost:8000/public-monitoring/history?station_id=station-1&parameter_code=pH&days=90'
+    );
+    expect(fetchMock.mock.calls[0][1]).toEqual({ signal: controller.signal });
+  });
+});
+
+describe('fetchHistoricalPublicMonitoring', () => {
+  it('requests historical records for one territory with a bounded limit', async () => {
+    const historicalResponse = {
+      source: {
+        name: 'NWDP CPCB and CWC manual surface-water records',
+        url: 'https://nwdp.nwic.gov.in',
+        connection_status: 'connected',
+        retrieved_at: '2026-03-01T08:00:00Z',
+        last_error: null,
+        warnings: [],
+      },
+      coverage: {
+        selected_territory: 'Kerala',
+        station_count: 1,
+        observation_count: 1,
+        matching_observation_count: 1,
+        latest_observation_at: '2025-01-01T03:00:00Z',
+        truncated: false,
+        source_truncated: false,
+        datasets: ['Central Pollution Control Board (CPCB)'],
+        historical: true,
+        available_parameters: ['pH'],
+        available_cities: ['Patna'],
+        applied_filters: {
+          parameter: 'pH',
+          city: 'Patna',
+          min_age_months: 0,
+          max_age_months: 12,
+        },
+      },
+      stations: [],
+    };
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(historicalResponse), { status: 200 })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const controller = new AbortController();
+
+    await expect(
+      fetchHistoricalPublicMonitoring(
+        'Kerala',
+        controller.signal,
+        {
+          parameter: 'pH',
+          city: 'Patna',
+          minAgeMonths: 0,
+          maxAgeMonths: 12,
+        },
+        100
+      )
+    ).resolves.toEqual(historicalResponse);
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      'http://localhost:8000/public-monitoring/historical?territory=Kerala&limit=100&parameter=pH&city=Patna&min_age_months=0&max_age_months=12'
+    );
+    expect(fetchMock.mock.calls[0][1]).toEqual({ signal: controller.signal });
+  });
+});
+
+describe('fetchHistoricalTerritories', () => {
+  it('loads the territories with historical datasets', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(['Bihar', 'Kerala']), { status: 200 })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const controller = new AbortController();
+
+    await expect(fetchHistoricalTerritories(controller.signal)).resolves.toEqual([
+      'Bihar',
+      'Kerala',
+    ]);
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      'http://localhost:8000/public-monitoring/historical/territories'
     );
     expect(fetchMock.mock.calls[0][1]).toEqual({ signal: controller.signal });
   });

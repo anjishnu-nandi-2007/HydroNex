@@ -130,7 +130,9 @@ export const ContactPage: React.FC = () => {
                 <span>Inquiries are stored by the HydroNex backend</span>
               </div>
               <p className="pt-2 border-t border-[#203C58]/70 leading-relaxed">
-                Submissions are saved in the backend database. The form does not send email or certify water safety.
+                Submissions are stored for the configured retention period (90 days by default),
+                then automatically deleted. No email is sent; please do not include passwords,
+                health details, or other sensitive information.
               </p>
             </div>
 
@@ -177,13 +179,23 @@ export const ContactPage: React.FC = () => {
                 </div>
               </div>
             ) : (
-              <form onSubmit={handleSubmit} noValidate className="space-y-5">
+              <form
+                onSubmit={handleSubmit}
+                noValidate
+                aria-describedby="inquiry-privacy-notice"
+                className="space-y-5"
+              >
                 <div>
                   <h2 className="font-display text-lg font-semibold text-[#F2F7FF]">
                     Send a Project Inquiry
                   </h2>
                   <p className="text-xs text-[#91A6C2] mt-1">
                     Share questions about HydroNex&apos;s public water-quality data, monitoring coverage, dashboard, or technical documentation.
+                  </p>
+                  <p id="inquiry-privacy-notice" className="mt-2 text-xs leading-relaxed text-[#91A6C2]">
+                    Your name, email, optional organization, topic, and message are stored for the
+                    configured retention period (90 days by default), then automatically deleted.
+                    No email is sent. Do not include sensitive information.
                   </p>
                 </div>
 

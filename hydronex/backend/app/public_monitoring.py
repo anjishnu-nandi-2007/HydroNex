@@ -131,6 +131,23 @@ class CpcbPublicData:
         if self._owns_client:
             self._client.close()
 
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            snapshot = self._snapshot
+            last_error = self._last_error
+            retrieved_at = snapshot["retrieved_at"] if snapshot else None
+        if snapshot is None:
+            connection_status = "unavailable"
+        elif last_error:
+            connection_status = "stale-cache"
+        else:
+            connection_status = "connected"
+        return {
+            "connection_status": connection_status,
+            "retrieved_at": retrieved_at,
+            "last_error": last_error,
+        }
+
     def _get_json_list(self, url: str) -> list[dict[str, Any]]:
         for attempt in range(self.max_retries + 1):
             try:

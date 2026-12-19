@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect
 
-from app.config import Settings
+from app.config import Settings, load_settings
 from app.main import _purge_expired_inquiries, create_app
 from app.models import PublicInquiry
 from app.public_monitoring import CpcbPublicData
@@ -72,11 +72,22 @@ def _empty_provider() -> CpcbPublicData:
     return CpcbPublicData(client=client)
 
 
+def test_default_frontend_origins_include_loopback_aliases(monkeypatch):
+    monkeypatch.delenv("FRONTEND_ORIGINS", raising=False)
+
+    assert load_settings().frontend_origins == (
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:5173",
+    )
+
+
 @pytest.fixture
 def client(tmp_path):
     settings = Settings(
         database_url="sqlite://",
-        frontend_origins=("http://localhost:3000",),
+        frontend_origins=("http://localhost:3000", "http://127.0.0.1:3000"),
     )
     app = create_app(database_url=f"sqlite:///{tmp_path / 'test.db'}", settings=settings)
     app.state.public_data_provider = _empty_provider()
@@ -112,6 +123,19 @@ def test_health_and_only_supported_routes_are_registered(client):
 
     tables = set(inspect(client.app.state.engine).get_table_names())
     assert tables == {"public_inquiries", "public_observation_history"}
+
+
+def test_cors_allows_vite_loopback_ip_origin(client):
+    response = client.options(
+        "/public-monitoring/territories",
+        headers={
+            "Origin": "http://127.0.0.1:3000",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:3000"
 
 
 def test_historical_endpoint_serves_data_only_when_cpcb_has_no_observations(client):

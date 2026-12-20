@@ -85,8 +85,6 @@ The backend provides these main endpoints:
 - `GET /public-monitoring/historical/territories` — Lists territories with historical dataset resources.
 - `POST /inquiries` — Validates and stores a contact inquiry.
 
-See [`backend/README.md`](./backend/README.md) for endpoint details and query parameters.
-
 ## Data sources and limitations
 
 ### Live data
